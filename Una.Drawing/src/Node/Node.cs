@@ -1,4 +1,4 @@
-﻿using Dalamud.Game.Text.SeStringHandling;
+﻿using Lumina.Text.ReadOnly;
 using System.Collections.Immutable;
 using System.Collections.ObjectModel;
 using System.Collections.Specialized;
@@ -53,39 +53,21 @@ public partial class Node : IDisposable
         }
     }
 
-    private byte[] _seStringPayload = [];
-
     /// <summary>
     /// Defines the textual content of this node.
     /// </summary>
-    public object? NodeValue {
+    public ReadOnlySeString NodeValue {
         get => _nodeValue;
         set {
-            switch (_nodeValue) {
-                case null when value is null:
-                    return;
-                case string oldStr when value is string newStr: {
-                    if (oldStr.Equals(newStr)) return;
-                    break;
-                }
-            }
-
-            switch (value) {
-                case SeString when ReferenceEquals(value, _nodeValue):
-                    return;
-                case SeString seStr: {
-                    byte[] payload = seStr.Encode();
-                    if (_seStringPayload.SequenceEqual(payload)) return;
-                    _seStringPayload = payload;
-                    break;
-                }
-            }
+            if (_nodeValue == value) return;
 
             _nodeValue           = value;
             _textCachedNodeValue = null;
             _mustRepaint         = true;
             _mustReflow          = true;
-            
+
+            RootNode._mustComputeBounds = true;
+
             ClearTextCache();
 
             OnPropertyChanged?.Invoke("NodeValue", _nodeValue);
@@ -99,7 +81,7 @@ public partial class Node : IDisposable
     /// Defining a tooltip makes this node interactive. This means that some
     /// nodes may no longer be interacted with if this node overlaps them.
     /// </remarks>
-    public string? Tooltip { get; set; }
+    public ReadOnlySeString Tooltip { get; set; }
 
     /// <summary>
     /// Returns a list of class names applied to this node.
@@ -198,6 +180,8 @@ public partial class Node : IDisposable
             _sortIndex           = value;
             RootNode._mustReflow = true;
 
+            RootNode._mustComputeBounds = true;
+
             OnSortIndexChanged?.Invoke();
             OnPropertyChanged?.Invoke("SortIndex", _childNodes);
         }
@@ -268,10 +252,10 @@ public partial class Node : IDisposable
     /// </summary>
     public bool IsDisposed { get; private set; }
 
-    private string? _id;
-    private object? _nodeValue;
-    private bool    _inheritTags;
-    private int     _sortIndex = -1;
+    private string?          _id;
+    private ReadOnlySeString _nodeValue;
+    private bool             _inheritTags;
+    private int              _sortIndex = -1;
 
     private readonly ObservableHashSet<string>   _classList   = [];
     private readonly ObservableHashSet<string>   _tagsList    = [];
@@ -326,12 +310,16 @@ public partial class Node : IDisposable
         OnDispose?.Invoke(this);
         OnDisposed();
 
+        // Detach first so the descendants' removals don't invalidate the live tree.
+        ParentNode?.ChildNodes.Remove(this);
+        ParentNode = null;
+
         lock (_childNodes) {
             foreach (var child in _childNodes.ToArray()) child.Dispose();
         }
 
-        NodeValue = null;
-        Tooltip   = null;
+        NodeValue = default;
+        Tooltip   = default;
 
         DisposeEventHandlersOf(OnClick);
         DisposeEventHandlersOf(OnDoubleClick);
@@ -388,9 +376,6 @@ public partial class Node : IDisposable
 
         _texture?.Dispose();
         _texture = null;
-
-        ParentNode?.ChildNodes.Remove(this);
-        ParentNode = null;
 
         lock (_childNodes) _childNodes = [];
         lock (_classList) _classList.Clear();
@@ -546,12 +531,14 @@ public partial class Node : IDisposable
         _textCachedWordWrap  = null;
         _textCachedNodeValue = null;
         _mustReflow          = true;
+        _mustComputeBounds   = true;
         _mustRepaint         = true;
     }
 
     private void HandleChildListChanged(object? _, NotifyCollectionChangedEventArgs e)
     {
-        ClearCachedQuerySelectors();
+        // Removals from a disposed node can't affect a live tree.
+        if (IsDisposed) return;
 
         switch (e) {
             case { Action: NotifyCollectionChangedAction.Add, NewItems: not null }: {
@@ -588,7 +575,7 @@ public partial class Node : IDisposable
     {
         if (_childNodes.Contains(node)) return;
 
-        node.ParentNode?.RemoveChild(this);
+        node.ParentNode?.RemoveChild(node);
 
         _childNodes.Add(node);
         node.ParentNode = this;
@@ -598,7 +585,7 @@ public partial class Node : IDisposable
     {
         if (_childNodes.Contains(node)) return;
 
-        node.ParentNode?.RemoveChild(this);
+        node.ParentNode?.RemoveChild(node);
 
         _childNodes.Insert(0, node);
         node.ParentNode = this;
@@ -645,7 +632,6 @@ public partial class Node : IDisposable
         if (!_childNodes.Contains(oldChild)) return;
 
         ClearQuerySelectorCache();
-        ClearCachedQuerySelectors();
 
         // Remove the new node from its parent if it has one.
         newChild.ParentNode?.RemoveChild(newChild);
@@ -667,10 +653,11 @@ public partial class Node : IDisposable
     private void OnChildAddedToList(Node node)
     {
         ClearQuerySelectorCache();
-        ClearCachedQuerySelectors();
 
         node.ParentNode?.RemoveChild(node);
         node.ParentNode = this;
+
+        node.ClearCachedQuerySelectorsRecursively();
 
         node.OnSortIndexChanged += SortChildren;
 
@@ -685,18 +672,30 @@ public partial class Node : IDisposable
     private void OnChildRemovedFromList(Node node)
     {
         ClearQuerySelectorCache();
-        ClearCachedQuerySelectors();
 
         node.ParentNode         =  null;
         node.OnSortIndexChanged -= SortChildren;
 
-        SortChildren();
+        // A disposed node is never matched again, so its subtree doesn't need
+        // to be invalidated.
+        if (!node.IsDisposed) node.ClearCachedQuerySelectorsRecursively();
+
+        // Changes made while this node was attached were signaled to its
+        // previous root, so its own subtree can't be assumed up-to-date.
+        node._mustComputeBounds = true;
+
         OnChildRemoved?.Invoke(node);
     }
 
     private void SortChildren()
     {
         if (_childNodes.Count < 2) return;
+
+        // In-order appends are the common case.
+        if (IsSortedBySortIndex()) {
+            SignalReflow();
+            return;
+        }
 
         // Stable sort based on SortIndex. This code is only executed when
         // nodes are added or removed from the node list, or when the
@@ -707,6 +706,15 @@ public partial class Node : IDisposable
         _childNodes.CollectionChanged += HandleChildListChanged;
 
         SignalReflow();
+    }
+
+    private bool IsSortedBySortIndex()
+    {
+        for (var i = 1; i < _childNodes.Count; i++) {
+            if (_childNodes[i - 1].SortIndex > _childNodes[i].SortIndex) return false;
+        }
+
+        return true;
     }
 
     [GeneratedRegex("^[A-Za-z]{1}[A-Za-z0-9_-]+$")]
